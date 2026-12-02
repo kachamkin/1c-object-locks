@@ -1,0 +1,19 @@
+{
+  "name": "1c-object-locks",
+  "version": "1.0.0",
+  "description": "Скилл: показывает объектные блокировки 1С/BAS («Объект БД» в консоли кластера) — какой сеанс держит каждую и какой это документ или элемент справочника. По имени или IP сервера, имени базы и учетным данным, через COM-администрирование или RAS",
+  "author": {
+    "name": "kachamkin",
+    "url": "https://github.com/kachamkin"
+  },
+  "repository": "https://github.com/kachamkin/1c-object-locks",
+  "license": "MIT",
+  "keywords": [
+    "1c",
+    "1c-enterprise",
+    "bas",
+    "locks",
+    "cluster",
+    "rac"
+  ]
+}

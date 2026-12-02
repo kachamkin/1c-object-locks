@@ -1,0 +1,160 @@
+<?xml version="1.0" encoding="utf-8"?>
+<job id="object-locks"><script language="JScript"><![CDATA[
+// COM-движок скилла 1c-object-locks. Человеческий отчёт строит object-locks.ps1, здесь только записи через табуляцию:
+//   CLUSTER <хост> <порт> <имя ИБ> <версия коннектора>
+//   LOCK <УИД> <время блокировки> <описание> <№ сеанса> <пользователь> <компьютер> <приложение> <начало сеанса> <последняя активность>
+//   RESOLVED <УИД> <Тип.Имя> <представление>
+//   NOTE <текст>
+//   ERROR <код> <текст>
+// Параметры — именованные аргументы (/ib:…) или переменные окружения V8OL_<ИМЯ> (так обёртка передаёт пароли,
+// чтобы их не было в командной строке процесса):
+//   mode     list (по умолчанию) | resolve
+//   agent    хост:порт агента, по умолчанию localhost:1540 (для list)
+//   ib       имя ИБ в кластере
+//   cuser, cpwd   администратор кластера
+//   resolve  1 — искать объекты по УИД через внешнее соединение (usr, pwd, srvr)
+//   uuids    УИД через запятую (для mode=resolve)
+//   srvr     сервер:порт для Srvr= внешнего соединения; в list по умолчанию <хост агента>:<порт кластера>
+//   progid   V83.COMConnector (по умолчанию) или V85.COMConnector
+//   out      файл отчёта (UTF-16); без него — вывод в консоль
+// Коды выхода: 0 — готово, 2 — не задана ИБ, 3 — не создаётся COM-коннектор, 4 — нет связи с агентом или кластером
+// (в том числе отказ в аутентификации), 5 — ИБ не найдена.
+
+var A = WScript.Arguments.Named, ENV = new ActiveXObject("WScript.Shell").Environment("PROCESS");
+function opt(n, d) {
+    if (A.Exists(n)) return String(A.Item(n));
+    var v = String(ENV("V8OL_" + n.toUpperCase()));
+    return v !== "" ? v : d;
+}
+var lines = [];
+function clean(v) { return v == null ? "" : String(v).replace(/[\t\r\n]+/g, " "); }
+function rec() {
+    var a = [];
+    for (var i = 0; i < arguments.length; i++) a.push(clean(arguments[i]));
+    lines.push(a.join("\t"));
+}
+function finish(code) {
+    var out = opt("out", "");
+    if (out) {
+        var f = new ActiveXObject("Scripting.FileSystemObject").CreateTextFile(out, true, true);
+        f.Write(lines.join("\r\n") + (lines.length ? "\r\n" : ""));
+        f.Close();
+    } else {
+        for (var i = 0; i < lines.length; i++) WScript.Echo(lines[i]);
+    }
+    WScript.Quit(code);
+}
+function vb(x) { return x == null ? [] : new VBArray(x).toArray(); }
+function pad(n) { return (n < 10 ? "0" : "") + n; }
+function iso(d) {
+    if (d == null) return "";
+    var t = new Date(d);
+    if (isNaN(t.getTime())) return "";
+    return t.getFullYear() + "-" + pad(t.getMonth() + 1) + "-" + pad(t.getDate()) + "T" +
+        pad(t.getHours()) + ":" + pad(t.getMinutes()) + ":" + pad(t.getSeconds());
+}
+function cs(v) { return '"' + String(v).replace(/"/g, '""') + '"'; }
+var ZERO = "00000000-0000-0000-0000-000000000000";
+
+var mode = opt("mode", "list"), ibName = opt("ib", ""), progid = opt("progid", "V83.COMConnector");
+if (!ibName) { rec("ERROR", "USAGE", "Не задано имя ИБ (ib)"); finish(2); }
+
+var c;
+try { c = new ActiveXObject(progid); }
+catch (e) { rec("ERROR", "COM", progid + ": " + e.message); finish(3); }
+
+// Поиск объектов по УИД во всех ссылочных таблицах: один запрос-объединение, при ошибке — по одной таблице.
+function resolve(srvr, ib, uuids) {
+    var conn;
+    try {
+        conn = c.Connect("Srvr=" + cs(srvr) + ";Ref=" + cs(ib) + ";Usr=" + cs(opt("usr", "")) + ";Pwd=" + cs(opt("pwd", "")));
+    } catch (e) {
+        rec("NOTE", "Внешнее соединение с " + srvr + "/" + ib + " не открылось: " + e.message);
+        return;
+    }
+    var KINDS = [["Catalogs", "Справочник"], ["Documents", "Документ"], ["ChartsOfCharacteristicTypes", "ПланВидовХарактеристик"],
+        ["ChartsOfAccounts", "ПланСчетов"], ["ChartsOfCalculationTypes", "ПланВидовРасчета"], ["ExchangePlans", "ПланОбмена"],
+        ["BusinessProcesses", "БизнесПроцесс"], ["Tasks", "Задача"]];
+    var parts = [], md = conn.Metadata;
+    for (var k = 0; k < KINDS.length; k++) {
+        var coll = md[KINDS[k][0]], mgrs = conn[KINDS[k][0]];
+        for (var m = 0; m < coll.Count(); m++) {
+            var name = coll.Get(m).Name;
+            try {
+                var mgr = mgrs[name], refs = conn.NewObject("Массив");
+                for (var u = 0; u < uuids.length; u++)
+                    refs.Добавить(mgr.ПолучитьСсылку(conn.NewObject("УникальныйИдентификатор", uuids[u])));
+                parts.push({ full: KINDS[k][1] + "." + name, refs: refs });
+            } catch (e) { rec("NOTE", "Пропущено " + KINDS[k][1] + "." + name + ": " + e.message); }
+        }
+    }
+    function text(p, i) {
+        return "ВЫБРАТЬ \"" + p.full + "\" КАК Тип, Т.Ссылка КАК Ссылка, ПРЕДСТАВЛЕНИЕ(Т.Ссылка) КАК Представление ИЗ " +
+            p.full + " КАК Т ГДЕ Т.Ссылка В (&П" + i + ")";
+    }
+    function take(q) {
+        var sel = q.Выполнить().Выбрать();
+        while (sel.Следующий())
+            rec("RESOLVED", String(conn.String(sel.Ссылка.УникальныйИдентификатор())).toLowerCase(), sel.Тип, sel.Представление);
+    }
+    var q = conn.NewObject("Запрос"), texts = [];
+    for (var i = 0; i < parts.length; i++) { texts.push(text(parts[i], i)); q.УстановитьПараметр("П" + i, parts[i].refs); }
+    try { q.Текст = texts.join(" ОБЪЕДИНИТЬ ВСЕ "); take(q); return; } catch (e) {}
+    var skipped = [];
+    for (var i = 0; i < parts.length; i++) {
+        try {
+            var q1 = conn.NewObject("Запрос");
+            q1.Текст = text(parts[i], 0);
+            q1.УстановитьПараметр("П0", parts[i].refs);
+            take(q1);
+        } catch (e) { skipped.push(parts[i].full); }
+    }
+    if (skipped.length) rec("NOTE", "Не проверены (нет прав или ошибка запроса): " + skipped.join(", "));
+}
+
+if (mode == "resolve") {
+    var list = opt("uuids", "").toLowerCase().split(/[,; ]+/), uuids = [];
+    for (var i = 0; i < list.length; i++) if (list[i] && list[i] != ZERO) uuids.push(list[i]);
+    if (uuids.length) resolve(opt("srvr", "localhost"), ibName, uuids);
+    finish(0);
+}
+
+var agentAddr = opt("agent", "localhost:1540"), agent;
+try { agent = c.ConnectAgent("tcp://" + agentAddr); }
+catch (e) { rec("ERROR", "AGENT", "Агент " + agentAddr + ": " + e.message); finish(4); }
+
+var cl = null, ib = null, names = [], authErrors = [], clusters;
+try { clusters = vb(agent.GetClusters()); }
+catch (e) { rec("ERROR", "AGENT", "Агент " + agentAddr + ", список кластеров: " + e.message); finish(4); }
+for (var i = 0; i < clusters.length && !ib; i++) {
+    var x = clusters[i];
+    try { agent.Authenticate(x, opt("cuser", ""), opt("cpwd", "")); }
+    catch (e) { authErrors.push(x.HostName + ":" + x.MainPort + ": " + e.message); continue; }
+    var ibs = vb(agent.GetInfoBases(x));
+    for (var j = 0; j < ibs.length; j++) {
+        names.push(ibs[j].Name);
+        if (ibs[j].Name.toLowerCase() == ibName.toLowerCase()) { cl = x; ib = ibs[j]; break; }
+    }
+}
+if (!ib) {
+    if (authErrors.length && !names.length) { rec("ERROR", "CLUSTER_AUTH", authErrors.join("; ")); finish(4); }
+    rec("ERROR", "NO_IB", names.join(", "));
+    if (authErrors.length) rec("NOTE", "Не пустили в кластер: " + authErrors.join("; "));
+    finish(5);
+}
+
+rec("CLUSTER", cl.HostName, cl.MainPort, ib.Name, progid);
+var locks = vb(agent.GetInfoBaseLocks(cl, ib)), uuids = [];
+for (var i = 0; i < locks.length; i++) {
+    var l = locks[i], d = String(l.LockDescr), obj = String(l.Object).toLowerCase();
+    if (!/^(Объект|Об.єкт|Object|DB object)/i.test(d) && obj == ZERO) continue;
+    var s = null;
+    try { s = l.Session; } catch (e) {}
+    if (s) rec("LOCK", obj, iso(l.LockedAt), d, s.SessionID, s.UserName, s.Host, s.AppID, iso(s.StartedAt), iso(s.LastActiveAt));
+    else rec("LOCK", obj, iso(l.LockedAt), d, "", "", "", "", "", "");
+    if (obj != ZERO) uuids.push(obj);
+}
+if (opt("resolve", "") == "1" && uuids.length)
+    resolve(opt("srvr", agentAddr.replace(/:\d+$/, "") + ":" + cl.MainPort), ib.Name, uuids);
+finish(0);
+]]></script></job>
