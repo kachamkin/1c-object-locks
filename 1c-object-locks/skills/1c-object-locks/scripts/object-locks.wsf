@@ -15,6 +15,11 @@
 //   resolve  1 — искать объекты по УИД через внешнее соединение (usr, pwd, srvr)
 //   uuids    УИД через запятую (для mode=resolve)
 //   srvr     сервер:порт для Srvr= внешнего соединения; в list по умолчанию <хост агента>:<порт кластера>
+//   file     каталог файловой базы: внешнее соединение File= вместо Srvr=/Ref= (для mode=resolve)
+//   regsigs  1 — для mode=resolve вывести пустой ключ записи каждого регистра: REGSIG <текст ключа> <Вид.Имя>.
+//            Файловая база хранит блокировку записи регистра как текст ключа; по составу измерений (без значений)
+//            обёртка находит регистр. Первый УИД там — ValueId типа ключа, а ЗначениеВСтрокуВнутр дает TypeId,
+//            поэтому сравнивается только остальная часть.
 //   progid   V83.COMConnector (по умолчанию) или V85.COMConnector
 //   out      файл отчёта (UTF-16); без него — вывод в консоль
 // Коды выхода: 0 — готово, 2 — не задана ИБ, 3 — не создаётся COM-коннектор, 4 — нет связи с агентом или кластером
@@ -56,8 +61,8 @@ function iso(d) {
 function cs(v) { return '"' + String(v).replace(/"/g, '""') + '"'; }
 var ZERO = "00000000-0000-0000-0000-000000000000";
 
-var mode = opt("mode", "list"), ibName = opt("ib", ""), progid = opt("progid", "V83.COMConnector");
-if (!ibName) { rec("ERROR", "USAGE", "Не задано имя ИБ (ib)"); finish(2); }
+var mode = opt("mode", "list"), ibName = opt("ib", ""), fileBase = opt("file", ""), progid = opt("progid", "V83.COMConnector");
+if (!ibName && !(mode == "resolve" && fileBase)) { rec("ERROR", "USAGE", "Не задано имя ИБ (ib)"); finish(2); }
 
 var c;
 try { c = new ActiveXObject(progid); }
@@ -65,17 +70,36 @@ catch (e) { rec("ERROR", "COM", progid + ": " + e.message); finish(3); }
 
 // Поиск объектов по УИД во всех ссылочных таблицах: один запрос-объединение, при ошибке — по одной таблице.
 function resolve(srvr, ib, uuids) {
-    var conn;
+    var conn, where = fileBase ? fileBase : srvr + "/" + ib;
     try {
-        conn = c.Connect("Srvr=" + cs(srvr) + ";Ref=" + cs(ib) + ";Usr=" + cs(opt("usr", "")) + ";Pwd=" + cs(opt("pwd", "")));
+        conn = c.Connect((fileBase ? "File=" + cs(fileBase) : "Srvr=" + cs(srvr) + ";Ref=" + cs(ib)) +
+            ";Usr=" + cs(opt("usr", "")) + ";Pwd=" + cs(opt("pwd", "")));
     } catch (e) {
-        rec("NOTE", "Внешнее соединение с " + srvr + "/" + ib + " не открылось: " + e.message);
+        rec("NOTE", "Внешнее соединение с " + where + " не открылось: " + e.message);
         return;
     }
+    var md = conn.Metadata;
+    if (regSigs) {
+        var REGS = [["InformationRegisters", "РегистрСведений"], ["AccumulationRegisters", "РегистрНакопления"],
+            ["AccountingRegisters", "РегистрБухгалтерии"], ["CalculationRegisters", "РегистрРасчета"]];
+        for (var k = 0; k < REGS.length; k++) {
+            var rcoll = md[REGS[k][0]], rmgrs = conn[REGS[k][0]];
+            for (var m = 0; m < rcoll.Count(); m++) {
+                var rname = rcoll.Get(m).Name;
+                try {
+                    var key = rmgrs[rname].СоздатьКлючЗаписи(conn.NewObject("Структура"));
+                    var body = String(conn.ValueToStringInternal(key)).replace(/\s+/g, "");
+                    var mm = /^\{"#",[0-9a-fA-F-]{36},([\s\S]*)\}$/.exec(body);
+                    if (mm) rec("REGSIG", mm[1], REGS[k][1] + "." + rname);
+                } catch (e) {}
+            }
+        }
+    }
+    if (!uuids.length) return;
     var KINDS = [["Catalogs", "Справочник"], ["Documents", "Документ"], ["ChartsOfCharacteristicTypes", "ПланВидовХарактеристик"],
         ["ChartsOfAccounts", "ПланСчетов"], ["ChartsOfCalculationTypes", "ПланВидовРасчета"], ["ExchangePlans", "ПланОбмена"],
         ["BusinessProcesses", "БизнесПроцесс"], ["Tasks", "Задача"]];
-    var parts = [], md = conn.Metadata;
+    var parts = [];
     for (var k = 0; k < KINDS.length; k++) {
         var coll = md[KINDS[k][0]], mgrs = conn[KINDS[k][0]];
         for (var m = 0; m < coll.Count(); m++) {
@@ -112,10 +136,12 @@ function resolve(srvr, ib, uuids) {
     if (skipped.length) rec("NOTE", "Не проверены (нет прав или ошибка запроса): " + skipped.join(", "));
 }
 
+var regSigs = false;
 if (mode == "resolve") {
     var list = opt("uuids", "").toLowerCase().split(/[,; ]+/), uuids = [];
     for (var i = 0; i < list.length; i++) if (list[i] && list[i] != ZERO) uuids.push(list[i]);
-    if (uuids.length) resolve(opt("srvr", "localhost"), ibName, uuids);
+    regSigs = opt("regsigs", "") == "1";
+    if (uuids.length || regSigs) resolve(opt("srvr", "localhost"), ibName, uuids);
     finish(0);
 }
 

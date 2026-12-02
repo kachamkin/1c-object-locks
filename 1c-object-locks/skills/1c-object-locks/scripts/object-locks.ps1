@@ -3,16 +3,22 @@
 Объектные блокировки 1С («Объект БД(<база>)» в консоли кластера): кто их держит и какой это объект.
 
 .DESCRIPTION
-Данные о блокировках берутся через COM-администрирование (object-locks.wsf, нужен зарегистрированный
-V83/V85.COMConnector той же версии, что сервер) или через RAS (rac, версия не важна, но RAS должен быть запущен).
+Серверная база: данные о блокировках берутся через COM-администрирование (object-locks.wsf, нужен
+зарегистрированный V83/V85.COMConnector той же версии, что сервер) или через RAS (rac, версия не важна, но RAS
+должен быть запущен).
+Файловая база (-Path): блокировки читаются из служебной базы 1Cv8tmp.1CD в каталоге базы (tmpdb.cs), без 1С.
 Объект по УИД ищется через внешнее соединение, если задан -User (пользователь ИБ; для базы без пользователей — -User '').
 
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File object-locks.ps1 -Server 192.168.1.10 -InfoBase trade -User Администратор -Password 123
+
+.EXAMPLE
+powershell -NoProfile -ExecutionPolicy Bypass -File object-locks.ps1 -Path \\fs01\Bases\Trade -User Администратор
 #>
 param(
     [string]$Server = 'localhost',          # имя или IP сервера 1С, можно с портом агента: srv:1540
-    [Parameter(Mandatory = $true)][string]$InfoBase,
+    [string]$InfoBase = '',                 # имя ИБ в кластере (серверная база)
+    [string]$Path = '',                     # каталог файловой базы (вместо -Server и -InfoBase)
     [string]$ClusterUser = '',
     [string]$ClusterPassword = '',
     [string]$User,                          # пользователь ИБ для поиска объектов; не задан — только УИД
@@ -29,6 +35,11 @@ $ZERO = '00000000-0000-0000-0000-000000000000'
 $APPS = @{ '1CV8' = 'толстый клиент'; '1CV8C' = 'тонкий клиент'; 'WebClient' = 'веб-клиент'; 'Designer' = 'конфигуратор';
     'COMConnection' = 'внешнее соединение'; 'BackgroundJob' = 'фоновое задание'; 'WSConnection' = 'веб-сервис';
     'HTTPServiceConnection' = 'HTTP-сервис'; 'SrvrConsole' = 'консоль кластера'; 'MobileClient' = 'мобильный клиент' }
+
+if (-not $InfoBase -and -not $Path) {
+    'Укажите -InfoBase <имя ИБ> (серверная база, вместе с -Server) или -Path <каталог файловой базы>.'
+    exit 2
+}
 
 $agentHost = $Server; $agentPort = 1540
 if ($Server -match '^(.+):(\d+)$') { $agentHost = $Matches[1]; $agentPort = [int]$Matches[2] }
@@ -157,35 +168,178 @@ function Get-ViaRac {
     [pscustomobject]@{ Code = 5; Records = @(, @('ERROR', 'NO_IB', ($names -join ', '))); ClusterPort = '' }
 }
 
+# Файловая база: блокировки и сеансы из служебной базы 1Cv8tmp.1CD, которую платформа держит в каталоге базы,
+# пока к ней кто-то подключен. Записи LOCK те же, что у COM-движка, плюс [10] PID процесса, [11] 'file',
+# [12] номер таблицы хранения ссылки.
+function Get-ViaFile {
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw "каталог не найден или недоступен" }
+    $dir = (Resolve-Path -LiteralPath $Path).ProviderPath
+    if (-not (Test-Path -LiteralPath (Join-Path $dir '1Cv8.1CD'))) { throw "в каталоге $dir нет 1Cv8.1CD — это не файловая база" }
+    $name = Split-Path $dir -Leaf
+    $recs = @(, @('FILEBASE', $dir, $name))
+    $tmp = Join-Path $dir '1Cv8tmp.1CD'
+    if (-not (Test-Path -LiteralPath $tmp)) { return [pscustomobject]@{ Records = $recs; Dir = $dir; NoSessions = $true } }
+    if (-not ('V8OL.TmpDb' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'tmpdb.cs') }
+    $users = $null; $locks = $null
+    for ($try = 1; $try -le 3; $try++) {
+        # платформа пишет в файл, пока мы читаем: при сбое разбора перечитать
+        try {
+            $db = New-Object V8OL.TmpDb $tmp
+            try { $users = $db.Records('ACTIVEUSERS'); $locks = $db.Records('OBJECTLOCKS') } finally { $db.Dispose() }
+            break
+        } catch {
+            # последний пользователь отключился, и платформа удалила файл
+            if (-not (Test-Path -LiteralPath $tmp)) { return [pscustomobject]@{ Records = $recs; Dir = $dir; NoSessions = $true } }
+            if ($try -eq 3) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+    $sessions = @{}
+    foreach ($u in $users) {
+        if ($u['SEANCEID']) { $sessions[[V8OL.TmpDb]::LeGuid([byte[]]$u['SEANCEID'])] = $u }
+    }
+    foreach ($l in $locks) {
+        $oid = [byte[]]$l['OBJECTID']; $src = [byte[]]$l['SOURCEID']
+        $uuid = $ZERO; $typeNo = ''; $keyType = ''; $keyRefs = @(); $keyDates = @(); $cut = ''; $keyBody = ''
+        if ($oid -and $oid.Length -eq 20) {
+            $typeNo = [string](($oid[0] -shl 24) -bor ($oid[1] -shl 16) -bor ($oid[2] -shl 8) -bor $oid[3])
+            $uuid = [V8OL.TmpDb]::RawUuid($oid, 4)
+        } elseif ($oid -and $oid.Length -gt 0) {
+            # Ключ записи регистра — текст: <ValueId типа ключа>,{…значения…}. Длиннее 256 байт платформа обрезает
+            # до 252 и дописывает 4 байта хеша.
+            $body = $oid
+            if ($oid.Length -ge 256) { $body = $oid[0..($oid.Length - 5)]; $cut = '1' }
+            $text = [Text.Encoding]::UTF8.GetString([byte[]]$body).TrimStart([char]0xFEFF)
+            if ($text -match '^\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}),') { $keyType = $Matches[1].ToLower() }
+            # состав ключа для сравнения с регистрами: без первого УИД, без пробелов; обрезанный — до последней запятой
+            $keyBody = ($text -replace '\s+', '') -replace '^[0-9a-fA-F-]{36},', ''
+            if ($cut -and $keyBody.LastIndexOf(',') -gt 0) { $keyBody = $keyBody.Substring(0, $keyBody.LastIndexOf(',')) }
+            foreach ($m in [regex]::Matches($text, '\{"#",[0-9a-fA-F-]{36},\d+:([0-9a-fA-F]{32})\}')) {
+                $h = $m.Groups[1].Value.ToLower()
+                if ($h -ne ('0' * 32)) { $keyRefs += $h.Substring(24, 8) + '-' + $h.Substring(20, 4) + '-' + $h.Substring(16, 4) + '-' + $h.Substring(0, 4) + '-' + $h.Substring(4, 12) }
+            }
+            foreach ($m in [regex]::Matches($text, '\{"D",(\d{14})\}')) {
+                $v = $m.Groups[1].Value
+                if ($v -ne '00010101000000') { $keyDates += '{0}.{1}.{2} {3}:{4}:{5}' -f $v.Substring(6, 2), $v.Substring(4, 2), $v.Substring(0, 4), $v.Substring(8, 2), $v.Substring(10, 2), $v.Substring(12, 2) }
+            }
+        }
+        $sid = if ($src -and $src.Length -ge 16) { [V8OL.TmpDb]::RawUuid($src, 0) } else { '' }
+        $info = ''
+        if ($l['LOCKINFO']) { $info = [Text.Encoding]::UTF8.GetString([byte[]]$l['LOCKINFO']).TrimStart([char]0xFEFF) }
+        # LOCKINFO: …{"<строка соединения>","<компьютер>",…{<сеанс>,1,"<приложение>",<…>,"<PID>",<пользователь>,"<имя>",…},<объект>}
+        $app = ''; $procId = ''; $user = ''; $comp = ''
+        if ($sid -and $info -match ('\{' + [regex]::Escape($sid) + ',\d+,"((?:[^"]|"")*)",[0-9a-fA-F-]{36},"(\d*)",[0-9a-fA-F-]{36},"((?:[^"]|"")*)"')) {
+            $app = $Matches[1]; $procId = $Matches[2]; $user = $Matches[3].Replace('""', '"')
+        }
+        if ($info -match '\{"(?:[^"]|"")*","((?:[^"]|"")*)"') { $comp = $Matches[1].Replace('""', '"') }
+        $descr = if ($typeNo) { "номер таблицы $typeNo" } elseif ($keyType) { 'ключ записи' } else { 'не ссылка' }
+        $tail = @($procId, 'file', $typeNo, $keyType, ($keyRefs -join ','), ($keyDates -join ', '), $cut, $keyBody)
+        $s = $sessions[$sid]
+        if ($s) {
+            $recs += , (@('LOCK', $uuid, $l['LOCKEDAT'], $descr, [string]$s['SEANCENUMB'], $s['USERNAME'], $s['HOSTNAME'], $s['APPID'], $s['CONNECTEDAT'], '') + $tail)
+        } else {
+            $recs += , (@('LOCK', $uuid, $l['LOCKEDAT'], $descr, '', $user, $comp, $app, '', '') + $tail)
+        }
+    }
+    [pscustomobject]@{ Records = $recs; Dir = $dir; NoSessions = $false }
+}
+
+# Состав ключа записи без значений: ссылки «номер_таблицы:*», даты, строки, числа и булевы — «*».
+function Get-KeySignature([string]$s) {
+    $s = $s -replace '\s+', ''
+    $s = $s -replace '\{"S","(?:[^"]|"")*"\}', '{"S",*}'
+    $s = $s -replace '\{"D",\d{14}\}', '{"D",*}'
+    $s = $s -replace '\{"N",-?[\d.]+\}', '{"N",*}'
+    $s = $s -replace '\{"B",[01]\}', '{"B",*}'
+    $s -replace '(\d+):[0-9a-fA-F]{32}', '$1:*'
+}
+
 function Write-Report($records, [string]$source) {
     $cl = $records | Where-Object { $_[0] -eq 'CLUSTER' } | Select-Object -First 1
+    $fb = $records | Where-Object { $_[0] -eq 'FILEBASE' } | Select-Object -First 1
     $locks = @($records | Where-Object { $_[0] -eq 'LOCK' })
     $found = @{}
     foreach ($r in ($records | Where-Object { $_[0] -eq 'RESOLVED' })) { $found[$r[1]] = "$($r[2]): $($r[3])" }
+    $sigs = @($records | Where-Object { $_[0] -eq 'REGSIG' } | ForEach-Object { [pscustomobject]@{ Sig = Get-KeySignature $_[1]; Name = $_[2] } })
     $notes = @($records | Where-Object { $_[0] -eq 'NOTE' } | ForEach-Object { $_[1] })
+    $where = if ($fb) { "файловая, $($fb[1])" } else { "кластер $($cl[1]):$($cl[2])" }
+    $base = if ($fb) { $fb[2] } else { $cl[3] }
     if (-not $locks.Count) {
-        "Объектных блокировок в базе $($cl[3]) нет (кластер $($cl[1]):$($cl[2]), данные: $source)."
+        "Объектных блокировок в базе $base нет ($where, данные: $source)."
         return
     }
-    "База $($cl[3]), кластер $($cl[1]):$($cl[2]), объектных блокировок: $($locks.Count) (данные: $source)"
+    "База $base, $where, объектных блокировок: $($locks.Count) (данные: $source)"
     $sorted = $locks | Sort-Object @{ Expression = { if ($_[4] -match '^\d+$') { [int]$_[4] } else { [int]::MaxValue } } }, @{ Expression = { $_[2] } }
     foreach ($l in $sorted) {
         ''
-        if ($l[4]) {
-            $app = $APPS[$l[7]]; if (-not $app) { $app = $l[7] }
-            "Сеанс $($l[4]) | $($l[5]) | $($l[6]) | $app | сеанс с $(Format-Time $l[8]), последняя активность $(Format-Time $l[9])"
+        $file = $l.Count -gt 11 -and $l[11] -eq 'file'
+        $app = $APPS[$l[7]]; if (-not $app) { $app = $l[7] }
+        $line = if ($l[4]) { "Сеанс $($l[4])" } elseif ($l[5]) { 'Сеанс ?' } else { '' }
+        if ($line) {
+            $line += " | $($l[5]) | $($l[6]) | $app"
+            if ($l.Count -gt 10 -and $l[10]) {
+                $line += " | процесс $($l[10])"
+                # процесс с этого компьютера, которого уже нет: клиент упал, блокировку уберет следующее подключение к базе
+                if ($file -and $l[6] -eq $env:COMPUTERNAME -and -not (Get-Process -Id ([int]$l[10]) -ErrorAction SilentlyContinue)) { $line += ' (уже завершен)' }
+            }
+            if ($l[8]) { $line += " | сеанс с $(Format-Time $l[8])" }
+            if ($l[9]) { $line += ", последняя активность $(Format-Time $l[9])" }
+            $line
         } else { 'Сеанс не указан' }
         "  блокировка с $(Format-Time $l[2])  [$($l[3])]"
         if ($l[1] -eq $ZERO) {
-            '  объект не ссылочный (запись регистра, константа и т. п.): консоль не сообщает, какой именно'
+            if ($file -and $l.Count -gt 13 -and $l[13]) {
+                $names = @()
+                if ($l.Count -gt 17 -and $l[17] -and $sigs.Count) {
+                    $ls = Get-KeySignature $l[17]
+                    $names = @($sigs | Where-Object { $_.Sig.StartsWith($ls) -or $ls.StartsWith($_.Sig) } | ForEach-Object { $_.Name })
+                }
+                if ($names.Count -eq 1) { "  запись регистра $($names[0])" }
+                elseif ($names.Count -gt 1) { "  запись одного из регистров с таким составом измерений: $($names -join ', ')" }
+                else { "  запись регистра (тип ключа $($l[13]))" }
+                $vals = @()
+                foreach ($u in ($l[14] -split ',' | Where-Object { $_ })) { $vals += $(if ($found.ContainsKey($u)) { $found[$u] } else { $u }) }
+                if ($l[15]) { $vals = @("дата $($l[15])") + $vals }
+                if ($vals.Count) { '  в ключе: ' + ($vals -join '; ') }
+                if ($l[16]) { '  (ключ длинный, платформа хранит его не целиком — значения могут быть неполными)' }
+            }
+            elseif ($file) { '  объект не ссылочный (запись регистра, константа и т. п.): какой именно, по блокировке не определить' }
+            else { '  объект не ссылочный (запись регистра, константа и т. п.): консоль не сообщает, какой именно' }
             continue
         }
         if ($found.ContainsKey($l[1])) { "  $($found[$l[1]])" }
         elseif ($resolve -and -not ($notes | Where-Object { $_ -like 'Внешнее соединение*' })) { '  объект с этим УИД не найден (удалён после блокировки?)' }
-        "  УИД $($l[1]), в SQL: _IDRRef = $(Get-SqlRef $l[1])"
+        if ($file) { "  УИД $($l[1])" } else { "  УИД $($l[1]), в SQL: _IDRRef = $(Get-SqlRef $l[1])" }
     }
     foreach ($n in $notes) { ''; $n }
     if (-not $resolve) { ''; 'Чтобы увидеть сами объекты, добавьте -User и -Password (пользователь ИБ).' }
+}
+
+# --- файловая база
+if ($Path) {
+    try { $r = Get-ViaFile }
+    catch { "Не удалось прочитать блокировки файловой базы ${Path}: $($_.Exception.Message)"; exit 1 }
+    $recs = @($r.Records)
+    if ($r.NoSessions) {
+        "К базе $($recs[0][2]) сейчас никто не подключен (в $($r.Dir) нет 1Cv8tmp.1CD): объектных блокировок нет."
+        exit 0
+    }
+    $lockRecs = @($recs | Where-Object { $_[0] -eq 'LOCK' })
+    $uuids = @(@($lockRecs | Where-Object { $_[1] -ne $ZERO } | ForEach-Object { $_[1] }) +
+        @($lockRecs | ForEach-Object { $_[14] -split ',' } | Where-Object { $_ }) | Select-Object -Unique)
+    $hasKeys = [bool]($lockRecs | Where-Object { $_.Count -gt 17 -and $_[17] })
+    if ($resolve -and ($uuids.Count -or $hasKeys)) {
+        $cn = Get-Connector $(if ($ProgId) { $ProgId } else { 'V83.COMConnector' })
+        if (-not $cn) { $recs += , @('NOTE', 'Объекты не определены: COM-коннектор не зарегистрирован') }
+        else {
+            $e = Invoke-Engine @{ mode = 'resolve'; file = $r.Dir; uuids = ($uuids -join ','); regsigs = $(if ($hasKeys) { '1' } else { '' }); usr = $User; pwd = $Password; progid = $cn.ProgId }
+            $recs += @($e.Records | Where-Object { $_[0] -in 'RESOLVED', 'REGSIG', 'NOTE' })
+            $err = $e.Records | Where-Object { $_[0] -eq 'ERROR' } | Select-Object -First 1
+            if ($err) { $recs += , @('NOTE', "Объекты не определены: $($err[2])") }
+        }
+    }
+    Write-Report $recs '1Cv8tmp.1CD'
+    exit 0
 }
 
 # --- выбор пути
