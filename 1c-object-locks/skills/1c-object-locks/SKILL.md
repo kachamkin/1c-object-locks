@@ -157,14 +157,14 @@ COM-администрировании (поле `object` в `rac lock list`) �
 ## Запуск на сервере клиента
 
 Если сервер отсюда недоступен, а у пользователя есть удалённый рабочий стол, пусть скопирует папку `scripts` на
-сервер целиком (`object-locks.cmd`, `object-locks.ps1`, `object-locks.wsf`, `tmpdb.cs`) и в этой папке выполнит:
+сервер целиком (`object-locks.ps1`, `object-locks.wsf`, `tmpdb.cs`) и в этой папке выполнит (в cmd или PowerShell):
 
 ```powershell
-.\object-locks.cmd -InfoBase <база> -User <пользователь ИБ> -Password <пароль>
+powershell -NoProfile -ExecutionPolicy Bypass -File object-locks.ps1 -InfoBase <база> -User <пользователь ИБ> -Password <пароль>
 ```
 
 - Для файловой базы вместо `-InfoBase` — `-Path <каталог базы>`.
-- `.\` нужен в PowerShell и при запрете поиска в текущем каталоге.
+- `-ExecutionPolicy Bypass` снимает запрет на запуск неподписанных сценариев только для этого запуска.
 - Пустой пароль не передавать вовсе: `-File` теряет пустые аргументы.
 - Сервер по умолчанию — `localhost`.
 - Если на сервере не зарегистрирован COM-коннектор, сценарий назовёт версию работающего агента и напишет готовую
@@ -173,8 +173,6 @@ COM-администрировании (поле `object` в `rac lock list`) �
 ## Как устроено
 
 - `scripts/object-locks.ps1` — точка входа: проверяет порты, выбирает путь и печатает отчёт.
-- `scripts/object-locks.cmd` — короткий запуск для сервера: передаёт аргументы в `object-locks.ps1` через
-  `powershell -ExecutionPolicy Bypass -File`.
 - `scripts/object-locks.wsf` — COM-движок для cscript (UTF-8, JScript): COM-администрирование
   (`ConnectAgent` → `GetInfoBaseLocks`) и внешнее соединение (`Srvr=…;Ref=…` или `File=…`). Пароли получает через
   переменные окружения процесса, а не через командную строку.

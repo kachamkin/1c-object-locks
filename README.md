@@ -112,10 +112,10 @@ claude plugin install 1c-object-locks --marketplace kachamkin/1c-object-locks
 | `-ProgId` | `V83.COMConnector` или `V85.COMConnector`; по умолчанию пробуются оба |
 
 Если порты 1С с вашего компьютера закрыты (частый случай с VPN, где открыт только RDP), скрипт так и скажет. Тогда
-скопируйте папку `scripts` на сервер и запустите там:
+скопируйте папку `scripts` на сервер и запустите там, в cmd или PowerShell:
 
 ```powershell
-.\object-locks.cmd -InfoBase trade -User Администратор
+powershell -NoProfile -ExecutionPolicy Bypass -File object-locks.ps1 -InfoBase trade -User Администратор
 ```
 
 Если на сервере не зарегистрирован COM-коннектор, скрипт назовет версию работающего агента 1С и напишет готовую
